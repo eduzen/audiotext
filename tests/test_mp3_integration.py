@@ -21,6 +21,7 @@ from audiotext.history import History
 from audiotext.settings import Settings
 
 MP3 = Path(__file__).with_name("fixtures") / "quick-brown-fox.mp3"
+MP4 = Path(__file__).with_name("fixtures") / "quick-brown-fox.mp4"
 BOT_USER = {"id": 42, "is_bot": True, "first_name": "AudioText", "username": "audiotext_test_bot"}
 CHAT = {"id": 123, "type": "private"}
 OTHER_CHAT = {"id": 456, "type": "private"}
@@ -35,6 +36,23 @@ AUDIO = {
     "mime_type": "audio/mpeg",
     "duration": 3,
     "file_size": MP3.stat().st_size,
+}
+VIDEO = {
+    "file_id": "test-video",
+    "file_unique_id": "test-video-unique",
+    "file_name": MP4.name,
+    "mime_type": "video/mp4",
+    "duration": 3,
+    "width": 320,
+    "height": 240,
+    "file_size": MP4.stat().st_size,
+}
+VIDEO_DOCUMENT = {
+    key: value for key, value in VIDEO.items() if key not in {"duration", "width", "height"}
+}
+MEDIA = {
+    AUDIO["file_id"]: (AUDIO, MP3),
+    VIDEO["file_id"]: (VIDEO, MP4),
 }
 
 
@@ -89,10 +107,17 @@ class FakeTelegram(BaseRequest):
                 params.get("chat_id") in CHATS and params.get("action") == "typing"
             ):
                 result = True
-            case ("POST", "getFile") if params.get("file_id") == AUDIO["file_id"]:
-                result = {**AUDIO, "file_path": f"music/{MP3.name}"}
-            case ("GET", name) if name == MP3.name:
-                return 200, MP3.read_bytes()
+            case ("POST", "getFile"):
+                media = MEDIA.get(str(params.get("file_id")))
+                if media is None:
+                    raise AssertionError(f"Unexpected Telegram file ID: {params}")
+                metadata, path = media
+                result = {**metadata, "file_path": f"media/{path.name}"}
+            case ("GET", name):
+                for _metadata, path in MEDIA.values():
+                    if name == path.name:
+                        return 200, path.read_bytes()
+                raise AssertionError(f"Unexpected Telegram download: {name}")
             case _:
                 raise AssertionError(f"Unexpected Telegram request: {call} {params}")
         return 200, json.dumps({"ok": True, "result": result}).encode()
@@ -141,19 +166,22 @@ class CommandMenuTest(unittest.IsolatedAsyncioTestCase):
         )
 
 
-class Mp3IntegrationTest(unittest.IsolatedAsyncioTestCase):
-    async def test_direct_audio_and_forwarded_voices_return_transcripts_and_remove_downloads(
+class MediaIntegrationTest(unittest.IsolatedAsyncioTestCase):
+    async def test_audio_video_and_forwarded_voices_return_transcripts_and_remove_downloads(
         self,
     ) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            settings = _settings_for(Path(directory))
+            settings = replace(
+                _settings_for(Path(directory)),
+                transcriptions_per_minute=10,
+            )
             temp_dir = Path(directory) / "downloads"
             telegram = FakeTelegram()
             application = await asyncio.to_thread(build_application, settings, request=telegram)
             date = 1700000000
             voice = {key: value for key, value in AUDIO.items() if key != "file_name"}
             cases = [
-                ({"audio": AUDIO}, ""),
+                ({"audio": AUDIO}, "", MP3.name),
                 (
                     {
                         "voice": voice,
@@ -169,6 +197,7 @@ class Mp3IntegrationTest(unittest.IsolatedAsyncioTestCase):
                         },
                     },
                     "Alex Rivera: ",
+                    MP3.name,
                 ),
                 (
                     {
@@ -180,12 +209,15 @@ class Mp3IntegrationTest(unittest.IsolatedAsyncioTestCase):
                         },
                     },
                     "Sam Lee: ",
+                    MP3.name,
                 ),
+                ({"video": VIDEO}, "", MP4.name),
+                ({"document": VIDEO_DOCUMENT}, "", MP4.name),
             ]
             async with application:
                 self.assertEqual(telegram.calls, [("POST", "getMe")])
-                for message_id, (fields, prefix) in enumerate(cases, start=1):
-                    with self.subTest(prefix=prefix):
+                for message_id, (fields, prefix, download_name) in enumerate(cases, start=1):
+                    with self.subTest(prefix=prefix, download_name=download_name):
                         telegram.calls.clear()
                         telegram.replies.clear()
                         update = Update.de_json(
@@ -211,7 +243,7 @@ class Mp3IntegrationTest(unittest.IsolatedAsyncioTestCase):
                                 ("POST", "sendMessage"),
                                 ("POST", "sendChatAction"),
                                 ("POST", "getFile"),
-                                ("GET", MP3.name),
+                                ("GET", download_name),
                                 ("POST", "sendMessage"),
                             ],
                         )
@@ -237,7 +269,7 @@ class Mp3IntegrationTest(unittest.IsolatedAsyncioTestCase):
                         FROM audios ORDER BY id
                         """
                     ).fetchall(),
-                    [(123, None, None), (123, 456, "Alex Rivera"), (123, None, "Sam Lee")],
+                    [(123, None, None), (123, 456, "Alex Rivera"), (123, None, "Sam Lee"), (123, None, None), (123, None, None)],
                 )
 
 
@@ -289,7 +321,7 @@ class AudioAdmissionIntegrationTest(unittest.IsolatedAsyncioTestCase):
                             await send(123, message_id=3)
                             await asyncio.wait_for(started.wait(), timeout=5)
                             self.assertEqual(
-                                telegram.replies, ["Audio received. Transcribing locally…"]
+                                telegram.replies, ["File received. Transcribing locally…"]
                             )
                             await send(123, message_id=4)
                             self.assertIn("per-minute transcription limit (1)", telegram.replies[-1])
@@ -426,9 +458,9 @@ class CommandIntegrationTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("Use /my_audio", await command("/my_audio 9223372036854775808"))
 
                 for text, expected in (
-                    ("/my_audio", "No saved audio on this page."),
-                    ("/my_audio 1", "No saved audio with that ID."),
-                    ("/delete_audio 1", "No saved audio with that ID."),
+                    ("/my_audio", "No saved transcripts on this page."),
+                    ("/my_audio 1", "No saved transcript with that ID."),
+                    ("/delete_audio 1", "No saved transcript with that ID."),
                 ):
                     with self.subTest(command=text):
                         reply = await self.command(
@@ -442,4 +474,4 @@ class CommandIntegrationTest(unittest.IsolatedAsyncioTestCase):
 
                 self.assertEqual(await command("/my_audio 1"), "Alex: Hello there.")
                 self.assertEqual(await command("/delete_audio 1"), "Saved transcript deleted.")
-                self.assertEqual(await command("/my_audio 1"), "No saved audio with that ID.")
+                self.assertEqual(await command("/my_audio 1"), "No saved transcript with that ID.")

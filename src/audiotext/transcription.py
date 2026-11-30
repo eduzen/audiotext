@@ -1,4 +1,4 @@
-"""Local Whisper model setup and audio transcription."""
+"""Local Whisper model setup and media transcription."""
 
 from __future__ import annotations
 
@@ -37,9 +37,9 @@ class Transcriber:
             )
         )
 
-    def transcribe(self, audio_path: Path) -> str:
+    def transcribe(self, media_path: Path) -> str:
         segments, _info = self._model.transcribe(
-            str(audio_path),
+            str(media_path),
             beam_size=1,
             vad_filter=True,
         )

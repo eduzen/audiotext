@@ -16,6 +16,8 @@ from telegram import (
     MessageOriginUser,
     Update,
     User,
+    Video,
+    VideoNote,
     Voice,
 )
 from telegram.constants import ChatAction, ChatType
@@ -50,20 +52,40 @@ AUDIO_EXTENSIONS: Final[frozenset[str]] = frozenset(
         ".wma",
     }
 )
+VIDEO_EXTENSIONS: Final[frozenset[str]] = frozenset(
+    {
+        ".3gp",
+        ".avi",
+        ".flv",
+        ".m4v",
+        ".mkv",
+        ".mov",
+        ".mp4",
+        ".mpeg",
+        ".mpg",
+        ".webm",
+        ".wmv",
+    }
+)
+MEDIA_EXTENSIONS: Final[frozenset[str]] = AUDIO_EXTENSIONS | VIDEO_EXTENSIONS
 MAX_TELEGRAM_MESSAGE: Final[int] = 4096
 OWNER_TELEGRAM_ID: Final[int] = 3652654  # eduzen
-type TelegramAttachment = Audio | Voice | Document
+type TelegramAttachment = Audio | Voice | Video | VideoNote | Document
 
 
-def _audio_attachment(message: Message) -> TelegramAttachment | None:
+def _transcription_attachment(message: Message) -> TelegramAttachment | None:
     if message.audio:
         return message.audio
     if message.voice:
         return message.voice
+    if message.video:
+        return message.video
+    if message.video_note:
+        return message.video_note
     document = message.document
     if document and (
-        (document.mime_type or "").startswith("audio/")
-        or Path(document.file_name or "").suffix.lower() in AUDIO_EXTENSIONS
+        (document.mime_type or "").startswith(("audio/", "video/"))
+        or Path(document.file_name or "").suffix.lower() in MEDIA_EXTENSIONS
     ):
         return document
     return None
@@ -72,14 +94,25 @@ def _audio_attachment(message: Message) -> TelegramAttachment | None:
 def _temporary_suffix(attachment: TelegramAttachment) -> str:
     file_name: str | None = getattr(attachment, "file_name", None)
     suffix: str = Path(file_name or "").suffix.lower()
-    if suffix in AUDIO_EXTENSIONS:
+    if suffix in MEDIA_EXTENSIONS:
         return suffix
+    mime_type: str = cast(str | None, getattr(attachment, "mime_type", None)) or ""
     suffix_by_mime_type: dict[str, str] = {
         "audio/ogg": ".ogg",
         "audio/mpeg": ".mp3",
         "audio/mp4": ".m4a",
+        "video/mp4": ".mp4",
+        "video/webm": ".webm",
+        "video/quicktime": ".mov",
+        "video/x-matroska": ".mkv",
     }
-    return suffix_by_mime_type.get(attachment.mime_type or "", ".audio")
+    if mime_type in suffix_by_mime_type:
+        return suffix_by_mime_type[mime_type]
+    if isinstance(attachment, (Video, VideoNote)) or mime_type.startswith("video/"):
+        return ".mp4"
+    return ".audio"
+
+
 
 
 def _history(context: ContextTypes.DEFAULT_TYPE) -> History:
@@ -118,11 +151,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.message:
         await _remember_user(update.message, _history(context))
         await update.message.reply_text(
-            "Send me an audio file, Telegram voice message, or audio document. "
-            "I’ll transcribe it locally and reply with the text. I save your Telegram user "
-            "details, transcripts, and any original sender details Telegram provides, "
-            "but not the audio files. In private chat, use /my_audio to see your history "
-            "or /delete_audio ID to remove a saved transcript."
+            "Send me an audio file, Telegram voice message, video, video note, or "
+            "audio/video document. I’ll transcribe it locally and reply with the text. "
+            "I save your Telegram user details, transcripts, and any original sender "
+            "details Telegram provides, but not the uploaded media. In private chat, "
+            "use /my_audio to see your history or /delete_audio ID to remove a saved transcript."
         )
 
 
@@ -131,8 +164,9 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if update.message:
         await _remember_user(update.message, _history(context))
         await update.message.reply_text(
-            "Supported audio includes MP3, M4A, WAV, FLAC, OGG/Opus, AAC, "
-            "WebM, and WMA. The current upload limit is "
+            "Supported audio includes MP3, M4A, WAV, FLAC, OGG/Opus, AAC, WebM, and WMA. "
+            "Videos and video notes with an audio track are supported, including MP4, MOV, "
+            "MKV, and WebM. The current upload limit is "
             f"{settings.max_upload_mb} MB. In private chat, use /my_audio to see your "
             "history or /delete_audio ID to remove a saved transcript. "
             "Use /contribute to help improve AudioText."
@@ -157,7 +191,7 @@ def _parse_audio_id(value: str) -> int | None:
 
 async def _private_history_user_id(message: Message, history: History) -> int | None:
     if message.chat.type != ChatType.PRIVATE:
-        await message.reply_text("Audio history is only available in a private chat with me.")
+        await message.reply_text("Transcript history is only available in a private chat with me.")
         return None
     return await _remember_user(message, history)
 
@@ -175,7 +209,7 @@ async def my_audio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         case [value] if (audio_id := _parse_audio_id(value)) is not None:
             saved = await asyncio.to_thread(history.get_audio, user_id, audio_id)
             if saved is None:
-                await message.reply_text("No saved audio with that ID.")
+                await message.reply_text("No saved transcript with that ID.")
             else:
                 await _reply_with_transcript(message, saved.text, saved.sender_name)
             return
@@ -189,7 +223,7 @@ async def my_audio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     entries = await asyncio.to_thread(history.list_audio, user_id, before_id)
     if not entries:
-        await message.reply_text("No saved audio on this page.")
+        await message.reply_text("No saved transcripts on this page.")
         return
     lines = ["Your saved transcripts (UTC):"]
     page = entries[:HISTORY_PAGE_SIZE]
@@ -218,7 +252,7 @@ async def delete_audio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await message.reply_text("Use /delete_audio ID.")
         return
     deleted = await asyncio.to_thread(history.delete_audio, user_id, audio_id)
-    await message.reply_text("Saved transcript deleted." if deleted else "No saved audio with that ID.")
+    await message.reply_text("Saved transcript deleted." if deleted else "No saved transcript with that ID.")
 
 
 async def _list_users(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -236,7 +270,7 @@ async def _list_users(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     await _reply_in_chunks(message, "\n".join(lines))
 
 
-async def _handle_audio_upload(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def _handle_media_upload(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.effective_message
     if message is None or message.sender_chat is not None:
         return
@@ -249,9 +283,9 @@ async def _handle_audio_upload(update: Update, context: ContextTypes.DEFAULT_TYP
     if allowed_users and user.id not in allowed_users:
         return
 
-    attachment = _audio_attachment(message)
+    attachment = _transcription_attachment(message)
     if attachment is None:
-        await message.reply_text("Please send an audio file or voice message.")
+        await message.reply_text("Please send an audio or video file, voice message, or video note.")
         return
 
     max_bytes: int = settings.max_upload_mb * 1024 * 1024
@@ -273,12 +307,12 @@ async def _handle_audio_upload(update: Update, context: ContextTypes.DEFAULT_TYP
             await message.reply_text("I’m transcribing another file. Please resend yours shortly.")
         case "accepted":
             context.application.create_task(
-                _transcribe_audio(message, attachment, context, settings, user, admission),
+                _transcribe_media(message, attachment, context, settings, user, admission),
                 update=update,
             )
 
 
-async def _transcribe_audio(
+async def _transcribe_media(
     message: Message,
     attachment: TelegramAttachment,
     context: ContextTypes.DEFAULT_TYPE,
@@ -290,7 +324,7 @@ async def _transcribe_audio(
     history = _history(context)
     tmp_path: Path | None = None
     try:
-        await message.reply_text("Audio received. Transcribing locally…")
+        await message.reply_text("File received. Transcribing locally…")
         await asyncio.to_thread(history.remember_user, uploader.id, uploader.full_name)
         if settings.temp_dir:
             settings.temp_dir.mkdir(parents=True, exist_ok=True)
@@ -306,7 +340,7 @@ async def _transcribe_audio(
         await telegram_file.download_to_drive(custom_path=str(tmp_path))
         text: str = await service.transcribe(tmp_path)
         if not text:
-            await message.reply_text("I couldn’t detect any speech in that audio.")
+            await message.reply_text("I couldn’t detect any speech in that file.")
             return
         sender_id, sender_name = _forwarded_sender(message)
         await asyncio.to_thread(
@@ -316,7 +350,7 @@ async def _transcribe_audio(
     except Exception:
         LOG.exception("Transcription failed")
         await message.reply_text(
-            "Sorry, I couldn’t transcribe that audio. Please check that it is a valid audio file and try again."
+            "Sorry, I couldn’t transcribe that file. Please check that it is a valid audio or video file and try again."
         )
     finally:
         admission.release()
@@ -351,7 +385,7 @@ async def _on_error(_update: object, context: ContextTypes.DEFAULT_TYPE) -> None
 
 async def _sync_command_menu(application: Application) -> None:
     default_commands = [
-        BotCommand("start", "Learn how to transcribe audio"),
+        BotCommand("start", "Learn how to transcribe media"),
         BotCommand("help", "See supported formats and upload limits"),
         BotCommand("contribute", "Contribute to AudioText on GitHub"),
     ]
@@ -390,8 +424,11 @@ def build_application(settings: Settings, *, request: BaseRequest | None = None)
             filters=filters.ChatType.PRIVATE & filters.User(user_id=OWNER_TELEGRAM_ID),
         )
     )
-    audio_filter = filters.UpdateType.MESSAGE & (filters.AUDIO | filters.VOICE | filters.Document.ALL)
-    application.add_handler(MessageHandler(audio_filter, _handle_audio_upload))
+    media_filter = (
+        filters.UpdateType.MESSAGE
+        & (filters.AUDIO | filters.VOICE | filters.VIDEO | filters.VIDEO_NOTE | filters.Document.ALL)
+    )
+    application.add_handler(MessageHandler(media_filter, _handle_media_upload))
     application.add_error_handler(_on_error)
     return application
 

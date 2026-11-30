@@ -1,2 +1,2 @@
-"""Telegram audio transcription using a local Whisper model."""
+"""Telegram audio and video transcription using a local Whisper model."""
 

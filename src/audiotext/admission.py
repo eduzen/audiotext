@@ -1,4 +1,4 @@
-"""Bound transcription work before downloading audio."""
+"""Bound transcription work before downloading media."""
 
 from collections import Counter, deque
 from time import monotonic
