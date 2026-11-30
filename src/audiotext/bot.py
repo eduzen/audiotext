@@ -21,7 +21,7 @@ from telegram import (
     Voice,
 )
 from telegram.constants import ChatAction, ChatType
-from telegram.error import TelegramError
+from telegram.error import NetworkError, TelegramError
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -374,6 +374,9 @@ def _split_message(text: str, limit: int = MAX_TELEGRAM_MESSAGE) -> list[str]:
 
 async def _on_error(_update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     error = context.error
+    if isinstance(error, NetworkError):
+        LOG.warning("Telegram network interruption; polling will retry")
+        return
     if error is not None:
         LOG.error(
             "Unhandled Telegram update error",
