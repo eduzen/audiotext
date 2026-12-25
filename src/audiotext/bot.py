@@ -32,6 +32,7 @@ from telegram.ext import (
 from telegram.request import BaseRequest
 
 from audiotext.admission import AudioAdmission
+from audiotext.errors import ProcessingError, ProcessingStage
 from audiotext.history import HISTORY_PAGE_SIZE, History
 from audiotext.service import TranscriptionService
 from audiotext.settings import Settings
@@ -324,34 +325,58 @@ async def _transcribe_media(
     history = _history(context)
     tmp_path: Path | None = None
     try:
-        await message.reply_text("File received. Transcribing locally…")
-        await asyncio.to_thread(history.remember_user, uploader.id, uploader.full_name)
-        if settings.temp_dir:
-            settings.temp_dir.mkdir(parents=True, exist_ok=True)
-        await context.bot.send_chat_action(chat_id=message.chat_id, action=ChatAction.TYPING)
-        with tempfile.NamedTemporaryFile(
-            prefix="audiotext-",
-            suffix=_temporary_suffix(attachment),
-            dir=settings.temp_dir,
-            delete=False,
-        ) as tmp:
-            tmp_path = Path(tmp.name)
-        telegram_file = await context.bot.get_file(attachment.file_id)
-        await telegram_file.download_to_drive(custom_path=str(tmp_path))
-        text: str = await service.transcribe(tmp_path)
+        try:
+            await message.reply_text("File received. Transcribing locally…")
+            await asyncio.to_thread(history.remember_user, uploader.id, uploader.full_name)
+            if settings.temp_dir:
+                settings.temp_dir.mkdir(parents=True, exist_ok=True)
+            await context.bot.send_chat_action(chat_id=message.chat_id, action=ChatAction.TYPING)
+            with tempfile.NamedTemporaryFile(
+                prefix="audiotext-",
+                suffix=_temporary_suffix(attachment),
+                dir=settings.temp_dir,
+                delete=False,
+            ) as tmp:
+                tmp_path = Path(tmp.name)
+        except Exception as error:
+            raise ProcessingError(ProcessingStage.PREPARATION) from error
+
+        try:
+            telegram_file = await context.bot.get_file(attachment.file_id)
+            await telegram_file.download_to_drive(custom_path=str(tmp_path))
+        except Exception as error:
+            raise ProcessingError(ProcessingStage.DOWNLOAD) from error
+
+        try:
+            text: str = await service.transcribe(tmp_path)
+        except Exception as error:
+            raise ProcessingError(ProcessingStage.TRANSCRIPTION) from error
         if not text:
             await message.reply_text("I couldn’t detect any speech in that file.")
             return
         sender_id, sender_name = _forwarded_sender(message)
-        await asyncio.to_thread(
-            history.save_audio, uploader.id, text, sender_id=sender_id, sender_name=sender_name
-        )
-        await _reply_with_transcript(message, text, sender_name)
+        try:
+            await asyncio.to_thread(
+                history.save_audio, uploader.id, text, sender_id=sender_id, sender_name=sender_name
+            )
+        except Exception as error:
+            raise ProcessingError(ProcessingStage.STORAGE) from error
+        try:
+            await _reply_with_transcript(message, text, sender_name)
+        except Exception as error:
+            raise ProcessingError(ProcessingStage.RESPONSE) from error
+    except ProcessingError as error:
+        LOG.exception("Media processing failed at stage=%s", error.stage.value)
+        try:
+            await message.reply_text(error.user_message)
+        except Exception:
+            LOG.exception("Could not send safe failure message for stage=%s", error.stage.value)
     except Exception:
-        LOG.exception("Transcription failed")
-        await message.reply_text(
-            "Sorry, I couldn’t transcribe that file. Please check that it is a valid audio or video file and try again."
-        )
+        LOG.exception("Media processing failed at stage=%s", ProcessingStage.INTERNAL.value)
+        try:
+            await message.reply_text(ProcessingError(ProcessingStage.INTERNAL).user_message)
+        except Exception:
+            LOG.exception("Could not send safe internal failure message")
     finally:
         admission.release()
         if tmp_path is not None:
