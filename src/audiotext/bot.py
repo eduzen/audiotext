@@ -36,6 +36,10 @@ from audiotext.errors import ProcessingError, ProcessingStage
 from audiotext.history import HISTORY_PAGE_SIZE, History
 from audiotext.service import TranscriptionService
 from audiotext.settings import Settings
+from audiotext.single_instance import (
+    acquire_single_instance_lock,
+    release_single_instance_lock,
+)
 from audiotext.transcription import Transcriber
 
 LOG: Final[logging.Logger] = logging.getLogger("audiotext.bot")
@@ -471,9 +475,13 @@ def main() -> None:
         level=settings.log_level,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
-    application = build_application(settings)
+    lock_fd: int = acquire_single_instance_lock(settings.database_path)
     LOG.info("AudioText bot is polling Telegram")
-    application.run_polling(allowed_updates=[Update.MESSAGE])
+    try:
+        application = build_application(settings)
+        application.run_polling(allowed_updates=[Update.MESSAGE])
+    finally:
+        release_single_instance_lock(settings.database_path, lock_fd)
 
 
 if __name__ == "__main__":
